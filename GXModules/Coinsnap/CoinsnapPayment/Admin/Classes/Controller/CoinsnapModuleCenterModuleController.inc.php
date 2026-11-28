@@ -105,7 +105,7 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
                 } catch (\Throwable $e) {
                     // An API error is not "no webhook": registering now would replace a working secret.
                     $webhookExists = true;
-                    $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap'),'error');
+                    $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap') . $this->apiRefusal('webhook check', $e),'error');
                 }
                 if (! $webhookExists){
                     if (! $this->registerWebhook($apiUrl, $apiKey, $storeId, $provider)) {
@@ -264,9 +264,26 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
             return $webhook;
 
         } catch (\Throwable $e) {
-            $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap'),'error');
+            $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap') . $this->apiRefusal('webhook registration', $e),'error');
             return false;
         }
+    }
+
+    // Logs the HTTP status and the API's own reason ("Webhook URL must be a valid HTTPS URL", "This store has reached
+    // its webhook limit") and returns that reason for the merchant: " (reason)" as escaped plain text, or ''.
+    private function apiRefusal(string $what, \Throwable $e): string
+    {
+        $answer = $e instanceof \Coinsnap\Exception\RequestException ? json_decode($e->getResponseBody(), true) : null;
+        $reason = is_array($answer) && is_string($answer['message'] ?? null) ? trim((string) preg_replace('/\s+/', ' ', strip_tags($answer['message']))) : '';
+        $reason = function_exists('mb_substr') ? mb_substr($reason, 0, 200) : substr($reason, 0, 200);
+        $status = $e instanceof \Coinsnap\Exception\RequestException ? 'status ' . (int) $e->getCode() : 'no answer from the server';
+        $line = 'Coinsnap: ' . $what . ' failed (' . $status . ')' . ($reason !== '' ? ': ' . $reason : '');
+        try {
+            \LogControl::get_instance()->notice($line, 'payment', 'coinsnap', 'warning');
+        } catch (\Throwable $logError) {
+            error_log($line);
+        }
+        return $reason !== '' ? ' (' . htmlspecialchars($reason, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ')' : '';
     }
 
     // The page gets no webhook secret and only a hint of each API key.
