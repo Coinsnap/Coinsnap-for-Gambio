@@ -533,6 +533,26 @@ namespace {
     save($c, ['provider' => 'btcpay', 'btcpay_serverurl' => 'file:///etc/passwd', 'btcpay_apikey' => 'k'] + $baseForm);
     check('admin: non-http BTCPay URL is not saved', (new CoinsnapStorage())->get('btcpay_serverurl') === '');
 
+    // ===== New Coinsnap store: the real API answers 400 "No webhooks found." for an empty webhook list =====
+    function newStoreSave(array $webhookListRoute): array
+    {
+        $new = ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234'];
+        $c = adminSetup($new);
+        array_unshift(CurlClient::$routes, $webhookListRoute);
+        save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+        $posts = array_values(array_filter(CurlClient::$calls, fn ($x) => $x[0] === 'POST' && preg_match('#/webhooks$#', $x[1])));
+        return [count($posts), (new CoinsnapStorage())->getWebhook('coinsnap', 'CS-NEW')['secret'] ?? '', $GLOBALS['messageStack']->messages];
+    }
+    [$posts, $secret, $messages] = newStoreSave(['GET', '#/webhooks$#', 400, '{"message":"No webhooks found."}']);
+    check('new store: 400 "No webhooks found." is an empty list, the webhook is registered', $posts === 1 && $secret === 'fresh-secret');
+    check('new store: the merchant sees "registered", not an error', in_array(['info', 'coinsnap_webhook_registered'], $messages, true)
+        && !in_array(['error', 'coinsnap_webhook_error'], $messages, true));
+    foreach ([[400, '{"message":"Store ID is required."}'], [400, 'Bad Request'], [401, '{"message":"Unauthorized"}'], [403, '{"message":"Forbidden"}'],
+        [429, '{"message":"Too many requests"}'], [500, '{"error":"An error occurred while trying to get webhooks."}'], ['down', '']] as [$status, $answer]) {
+        [$posts, $secret] = newStoreSave(['GET', '#/webhooks$#', $status, $answer]);
+        check("new store: webhook list answer $status " . substr($answer, 0, 30) . ' stays an error, nothing is registered', $posts === 0 && $secret === '');
+    }
+
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);
 }
