@@ -73,12 +73,25 @@ namespace {
     {
         public $coo_order;
         public $coo_order_total;
+        public $redirectUrl = null;
+        public $initialised = false;
+        public function check_redirect() { return false; }
+        public function set_redirect_url($url) { $this->redirectUrl = $url; }
+        protected function _initOrderData() { $this->initialised = true; throw new RuntimeException('order processing started'); }
+    }
+    class LogControl
+    {
+        public static array $lines = [];
+        public static function get_instance(): self { return new self(); }
+        public function notice($line, $group = '', $file = '', $level = '') { self::$lines[] = $line; if (getenv('COINSNAP_TEST_ECHO_LOG')) { echo "LOG $line\n"; } }
     }
     function xtc_href_link($page, $params = '') { return 'https://shop.example/' . $page; }
     function xtc_db_query($q) { return []; }
     function xtc_db_fetch_array($r) { return []; }
     function xtc_db_input($v) { return addslashes((string) $v); }
 
+    // Not the real API host: every call of the module must go where this constant says.
+    define('COINSNAP_SERVER_URL', 'https://api.coinsnap.test');
     define('COINSNAP_SERVER_PATH', 'stores');
     define('COINSNAP_REFERRAL_CODE', 'TEST');
     define('HTTPS_SERVER', 'https://shop.example');
@@ -136,6 +149,25 @@ namespace {
         return ['url' => $url, 'body' => null];
     }
 
+    // Child process of the "refused invoice" case below: getInvoiceUrl() ends in exit when no invoice is created.
+    if (($argv[1] ?? '') === 'refused-invoice') {
+        ConfigurationStorage::$data = ['provider' => 'coinsnap', 'storeid' => 'CS-STORE-1', 'apikey' => 'cs-key-1234'];
+        $GLOBALS['messageStack'] = new class { public function add($c, $m, $t = '') { echo "BUYER $m\n"; } };
+        CurlClient::$routes = [['POST', '#/invoices$#', 403, '{"message":"Top up your prepaid balance to accept new payments."}']];
+        $p = new Coinsnap_CheckoutProcessProcess();
+        $p->coo_order = $order;
+        $p->coo_order_total = new OrderTotalStub();
+        $ref = new ReflectionProperty($p, 'configuration');
+        $ref->setAccessible(true);
+        $ref->setValue($p, new CoinsnapStorage());
+        $ref = new ReflectionProperty($p, 'languageTextManager');
+        $ref->setAccessible(true);
+        $ref->setValue($p, new LanguageTextManager());
+        $p->getInvoiceUrl('4711');
+        echo "NOT REACHED\n";
+        exit(0);
+    }
+
     foreach (['coinsnap', 'btcpay'] as $provider) {
         $r = invoiceRequest($provider, clone $order);
         $b = $r['body'] ?? [];
@@ -170,6 +202,48 @@ namespace {
     $r = invoiceRequest('coinsnap', $bare);
     check('sparse order: invoice created with orderId', $r['url'] === 'https://pay.example/i/INV-1' && ($r['body']['orderId'] ?? null) === '4711'
         && ($r['body']['metadata']['buyerName'] ?? null) === 'A B' && !isset($r['body']['metadata']['lineItems']), $r['body']['metadata'] ?? null);
+
+    // ===== All calls of one module go to one host; Coinsnap makes no call to the rates service =====
+    invoiceRequest('coinsnap', clone $order);
+    $urls = array_column(CurlClient::$calls, 1);
+    check('coinsnap: every API call goes to COINSNAP_SERVER_URL', $urls !== [] && array_unique(array_map(fn ($u) => parse_url($u, PHP_URL_HOST), $urls)) === ['api.coinsnap.test'], $urls);
+    check('coinsnap: no call to the rates service', !preg_grep('/coingecko/', $urls), $urls);
+
+    // ===== No payment without a connected webhook (stored state only) =====
+    function proceedWith(array $stored): Coinsnap_CheckoutProcessProcess
+    {
+        ConfigurationStorage::$data = ['provider' => 'coinsnap', 'storeid' => 'CS-STORE-1', 'apikey' => 'cs-key-1234'] + $stored;
+        LogControl::$lines = [];
+        CurlClient::$calls = [];
+        $_SESSION = ['payment' => 'coinsnap'];
+        $p = new Coinsnap_CheckoutProcessProcess();
+        try {
+            $p->result = $p->proceed();
+        } catch (RuntimeException $e) {
+            $p->result = $e->getMessage();
+        }
+        return $p;
+    }
+    $p = proceedWith([]);
+    check('no stored webhook: the buyer is sent back to the payment step with the "not available" text',
+        $p->result === true && $p->redirectUrl === 'https://shop.example/checkout_payment.php' && !$p->initialised, [$p->result, $p->redirectUrl]);
+    check('no stored webhook: no order is created and no API call is made', !$p->initialised && CurlClient::$calls === []);
+    check('no stored webhook: the log says why', preg_grep('/the webhook is not connected/', LogControl::$lines) !== [], LogControl::$lines);
+    $p = proceedWith([CoinsnapStorage::webhookKey('coinsnap', 'OTHER-STORE') => json_encode(['id' => 'w', 'secret' => 's', 'url' => 'u'])]);
+    check('webhook of another store: refused', $p->result === true && !$p->initialised);
+    $p = proceedWith([CoinsnapStorage::webhookKey('coinsnap', 'CS-STORE-1') => json_encode(['id' => 'w', 'secret' => 's', 'url' => 'u'])]);
+    check('webhook of this store: the checkout goes on', $p->result === 'order processing started');
+    $p = proceedWith(['webhook' => json_encode(['id' => 'old', 'secret' => 'legacy-secret', 'url' => 'u'])]);
+    check('shared webhook record from before 1.2.0: the checkout still goes on', $p->result === 'order processing started');
+    $p = proceedWith(['webhook_id' => 'old', 'webhook_secret' => 'v100-secret', 'webhook_url' => 'u']);
+    check('webhook settings of 1.0.0: the checkout still goes on', $p->result === 'order processing started');
+    $_SESSION = ['payment' => 'moneyorder'];
+
+    // ===== A refused invoice is logged with the API's reason (the checkout's exit is unchanged) =====
+    $out = (string) shell_exec('COINSNAP_TEST_ECHO_LOG=1 ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' refused-invoice 2>/dev/null');
+    check('refused invoice: status and the API\'s reason are logged', strpos($out, 'LOG Coinsnap: invoice creation failed for order 4711 (status 403: Top up your prepaid balance to accept new payments.)') !== false, $out);
+    check('refused invoice: the buyer text is unchanged and the process still ends there', strpos($out, 'BUYER invoice request error') !== false && strpos($out, 'NOT REACHED') === false, $out);
+    check('refused invoice: no API key or store ID in the log', !preg_match('/cs-key-1234|CS-STORE-1/', $out), $out);
 
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);

@@ -75,7 +75,17 @@ namespace {
         public static function create_object($class, $args = [], $singleton = false) { return new LanguageTextManager(); }
         public static function load_origin_class($c) {}
     }
-    class LanguageTextManager { public function get_text($key, $section = '') { return $key; } }
+    class LogControl
+    {
+        public static array $lines = [];
+        public static function get_instance(): self { return new self(); }
+        public function notice($line, $group = '', $file = '', $level = '') { self::$lines[] = $line; }
+    }
+    class LanguageTextManager
+    {
+        // The key stands for the text; the two outcome texts keep their %s for the server's reason.
+        public function get_text($key, $section = '') { return in_array($key, ['coinsnap_saved_not_connected', 'coinsnap_saved_not_checked'], true) ? $key . '%s' : $key; }
+    }
     class MessageStack
     {
         public array $messages = [];
@@ -120,11 +130,11 @@ namespace {
 
     $passed = 0;
     $failed = 0;
-    function check(string $name, bool $ok): void
+    function check(string $name, bool $ok, $detail = null): void
     {
         global $passed, $failed;
         $ok ? $passed++ : $failed++;
-        echo ($ok ? 'PASS ' : 'FAIL ') . $name . "\n";
+        echo ($ok ? 'PASS ' : 'FAIL ') . $name . ($ok || $detail === null ? '' : ' -- got ' . json_encode($detail)) . "\n";
     }
 
     // ---- Fakes for the webhook controller ----
@@ -532,6 +542,74 @@ namespace {
     $c = adminSetup($stored);
     save($c, ['provider' => 'btcpay', 'btcpay_serverurl' => 'file:///etc/passwd', 'btcpay_apikey' => 'k'] + $baseForm);
     check('admin: non-http BTCPay URL is not saved', (new CoinsnapStorage())->get('btcpay_serverurl') === '');
+
+    // ===== New Coinsnap store: the real API answers 400 "No webhooks found." for an empty webhook list =====
+    function newStoreSave(array $webhookListRoute): array
+    {
+        $new = ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234'];
+        $c = adminSetup($new);
+        array_unshift(CurlClient::$routes, $webhookListRoute);
+        save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+        $posts = array_values(array_filter(CurlClient::$calls, fn ($x) => $x[0] === 'POST' && preg_match('#/webhooks$#', $x[1])));
+        return [count($posts), (new CoinsnapStorage())->getWebhook('coinsnap', 'CS-NEW')['secret'] ?? '', $GLOBALS['messageStack']->messages];
+    }
+    [$posts, $secret, $messages] = newStoreSave(['GET', '#/webhooks$#', 400, '{"message":"No webhooks found."}']);
+    check('new store: 400 "No webhooks found." is an empty list, the webhook is registered', $posts === 1 && $secret === 'fresh-secret');
+    check('new store: the merchant sees "registered", not an error', in_array(['info', 'coinsnap_webhook_registered'], $messages, true)
+        && array_filter($messages, fn ($m) => $m[0] === 'error') === []);
+    foreach ([[400, '{"message":"Store ID is required."}'], [400, 'Bad Request'], [401, '{"message":"Unauthorized"}'], [403, '{"message":"Forbidden"}'],
+        [429, '{"message":"Too many requests"}'], [500, '{"error":"An error occurred while trying to get webhooks."}'], ['down', '']] as [$status, $answer]) {
+        [$posts, $secret] = newStoreSave(['GET', '#/webhooks$#', $status, $answer]);
+        check("new store: webhook list answer $status " . substr($answer, 0, 30) . ' stays an error, nothing is registered', $posts === 0 && $secret === '');
+    }
+
+    // ===== The API's reason for a refused webhook reaches the merchant and the log =====
+    function refusedSave(array $route): array
+    {
+        LogControl::$lines = [];
+        $c = adminSetup(['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234']);
+        array_unshift(CurlClient::$routes, ['GET', '#/webhooks$#', 400, '{"message":"No webhooks found."}'], $route);
+        save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+        return [implode("\n", array_column(array_filter($GLOBALS['messageStack']->messages, fn ($m) => $m[0] === 'error'), 1)), implode("\n", LogControl::$lines)];
+    }
+    [$shown, $logged] = refusedSave(['POST', '#/webhooks$#', 403, '{"message":"This store has reached its webhook limit. Please contact support to raise it."}']);
+    check('refused webhook: the merchant sees the API\'s reason', $shown === 'coinsnap_saved_not_connected (This store has reached its webhook limit. Please contact support to raise it.)', $shown);
+    check('refused webhook: status and reason are logged', strpos($logged, 'status 403') !== false && strpos($logged, 'reached its webhook limit') !== false);
+    check('refused webhook: no API key or store ID in the log', preg_match('/cs-key-1234|CS-NEW/', $logged) === 0);
+    [$shown] = refusedSave(['POST', '#/webhooks$#', 400, '{"message":"<script>alert(1)</script><b>Webhook URL</b> must be a valid HTTPS URL"}']);
+    check('refused webhook: the reason is shown as plain text', strpos($shown, '<') === false && strpos($shown, 'must be a valid HTTPS URL') !== false);
+    [$shown] = refusedSave(['POST', '#/webhooks$#', 400, json_encode(['message' => str_repeat('x', 500)])]);
+    check('refused webhook: the reason is capped at 200 characters', strpos($shown, str_repeat('x', 200)) !== false && strpos($shown, str_repeat('x', 201)) === false);
+    [$shown, $logged] = refusedSave(['POST', '#/webhooks$#', 500, '<html>Internal Server Error</html>']);
+    check('refused webhook: an answer without a message keeps the plain error', $shown === 'coinsnap_saved_not_connected' && strpos($logged, 'status 500') !== false, $shown);
+    LogControl::$lines = [];
+    $c = adminSetup(['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234']);
+    array_unshift(CurlClient::$routes, ['GET', '#/webhooks$#', 429, '{"message":"Too many requests, please try again later."}']);
+    save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+    check('failed webhook check: the merchant sees the API\'s reason', in_array(['error', 'coinsnap_saved_not_connected (Too many requests, please try again later.)'], $GLOBALS['messageStack']->messages, true)
+        && strpos(implode("\n", LogControl::$lines), 'status 429') !== false);
+
+    // ===== One outcome on save: never "saved" or "webhook exists" next to a webhook error =====
+    $infos = fn () => array_column(array_filter($GLOBALS['messageStack']->messages, fn ($m) => $m[0] === 'info'), 1);
+    $errors = fn () => array_column(array_filter($GLOBALS['messageStack']->messages, fn ($m) => $m[0] === 'error'), 1);
+    [$shown] = refusedSave(['POST', '#/webhooks$#', 403, '{"message":"This store has reached its webhook limit."}']);
+    check('refused webhook: one error, no "webhook exists", "registered" or "saved" message', count($errors()) === 1 && $infos() === [], [$errors(), $infos()]);
+    check('refused webhook: nothing counts as connected', (new CoinsnapStorage())->getWebhook('coinsnap', 'CS-NEW', true) === null);
+
+    $withLegacy = ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234', 'webhook' => json_encode(['id' => 'old', 'secret' => 'legacy-secret', 'url' => 'u'])];
+    $c = adminSetup($withLegacy);
+    array_unshift(CurlClient::$routes, ['POST', '#/webhooks$#', 400, '{"message":"Webhook URL must be a valid HTTPS URL"}']);
+    save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+    check('refused webhook: the old shared record (its webhook was removed on the server) no longer counts as connected',
+        (new CoinsnapStorage())->getWebhook('coinsnap', 'CS-NEW', true) === null);
+
+    $mine = ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => 'cs-key-1234',
+        CoinsnapStorage::webhookKey('coinsnap', 'CS-NEW') => json_encode(['id' => 'wh1', 'secret' => 'whsec', 'url' => 'https://shop.example/shop.php?do=CoinsnapWebhook/Index'])];
+    $c = adminSetup($mine);
+    array_unshift(CurlClient::$routes, ['GET', '#/webhooks/wh1$#', 500, '{"message":"Internal error"}']);
+    save($c, ['provider' => 'coinsnap', 'storeid' => 'CS-NEW', 'apikey' => '', 'btcpay_serverurl' => '', 'btcpay_storeid' => '', 'btcpay_apikey' => '']);
+    check('webhook check failed, webhook stored: "could not be checked", no "webhook exists", the record stays',
+        $errors() === ['coinsnap_saved_not_checked (Internal error)'] && $infos() === [] && ((new CoinsnapStorage())->getWebhook('coinsnap', 'CS-NEW')['secret'] ?? '') === 'whsec', [$errors(), $infos()]);
 
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);

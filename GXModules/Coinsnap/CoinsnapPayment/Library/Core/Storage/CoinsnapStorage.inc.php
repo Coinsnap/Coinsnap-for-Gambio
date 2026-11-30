@@ -80,6 +80,20 @@ class CoinsnapStorage extends ConfigurationStorage {
         return is_array($webhook) ? $webhook : null;
     }
 
+    // Removes this store's record and the old shared ones: nothing counts as connected any more.
+    public function clearWebhook(string $provider, string $storeId): void {
+        foreach ([self::webhookKey($provider, $storeId), 'webhook', 'webhook_id', 'webhook_secret', 'webhook_url'] as $key) {
+            $this->set($key, '');
+        }
+    }
+
+    // True when the webhook of this provider and store, with its secret, is stored (for shops not saved since before
+    // 1.2.0: the old shared record). Stored state only, no API call.
+    public function webhookConnected(string $provider, string $storeId): bool {
+        $webhook = $this->getWebhook($provider, $storeId, true);
+        return is_array($webhook) && (string) ($webhook['secret'] ?? '') !== '';
+    }
+
     public function setWebhook(string $provider, string $storeId, array $webhook): void {
         $this->set(self::webhookKey($provider, $storeId), json_encode($webhook));
         // The old shared records (1.1.0 and 1.0.0) are replaced by the per-store one.
