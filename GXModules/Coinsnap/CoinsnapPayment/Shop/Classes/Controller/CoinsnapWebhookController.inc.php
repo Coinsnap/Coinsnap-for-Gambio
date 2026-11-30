@@ -21,6 +21,8 @@ use GXModules\Library\Webhook\InvoiceDecision;
 use GXModules\Library\Webhook\InvoiceRecord;
 use GXModules\Library\Webhook\Signature;
 
+if(!defined('COINSNAP_SERVER_URL')){ define( 'COINSNAP_SERVER_URL', 'https://app.coinsnap.io' ); }
+
 class CoinsnapWebhookController extends HttpViewController {
 
     // Orders placed before 1.2.0 have no invoice record; they are accepted against their order total for one day only.
@@ -48,7 +50,7 @@ class CoinsnapWebhookController extends HttpViewController {
     }        
             
     public function getApiUrl() {
-        return ($this->getProvider() === 'btcpay')? $this->configuration->get('btcpay_serverurl') : 'https://app.coinsnap.io';
+        return ($this->getProvider() === 'btcpay')? $this->configuration->get('btcpay_serverurl') : COINSNAP_SERVER_URL;
     }	
 
     public function getStoreId() {

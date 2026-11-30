@@ -12,6 +12,8 @@ use GXModules\Library\{
 use GXModules\Shop\Classes\Model\CoinsnapTransactionModel;
 use Gambio\Core\Application;
 
+if(!defined('COINSNAP_SERVER_URL')){ define( 'COINSNAP_SERVER_URL', 'https://app.coinsnap.io' ); }
+
 //use Coinsnap\Model\{AddressCreate, LineItemCreate, LineItemType, Transaction, TransactionCreate};
 //use Coinsnap\Model\TransactionPending;
 
@@ -31,6 +33,13 @@ class Coinsnap_CheckoutProcessProcess extends Coinsnap_CheckoutProcessProcess_pa
             return parent::proceed();
 	}
 		
+        // Without this store's webhook the shop is never told about the payment: no order and no invoice are created.
+        if (!$this->configuration->webhookConnected($this->getProvider(), (string) $this->getStoreId())) {
+            $this->writeLog('Coinsnap: payment not started, the webhook is not connected. Save the module settings to connect it.');
+            $this->set_redirect_url(xtc_href_link('checkout_payment.php', 'payment_error=payment_method_not_available', 'SSL'));
+            return true;
+        }
+
 	$_SESSION['gambio_hub_selection'] = $_SESSION['payment'];
 	if ($this->check_redirect()) {
             return true;
@@ -179,6 +188,12 @@ class Coinsnap_CheckoutProcessProcess extends Coinsnap_CheckoutProcessProcess_pa
                     $walletMessage
                 )->getData();
             } catch (\Throwable $e) {
+                $answer = $e instanceof \Coinsnap\Exception\RequestException ? json_decode($e->getResponseBody(), true) : null;
+                $reason = is_array($answer) && is_string($answer['message'] ?? null) ? trim((string) preg_replace('/\s+/', ' ', strip_tags($answer['message']))) : '';
+                $reason = function_exists('mb_substr') ? mb_substr($reason, 0, 200) : substr($reason, 0, 200);
+                $status = $e instanceof \Coinsnap\Exception\RequestException ? 'status ' . (int) $e->getCode() : 'no answer from the server';
+                // The status and the API's own reason only: never a key, a secret or the request.
+                $this->writeLog('Coinsnap: invoice creation failed for order ' . preg_replace('/[^A-Za-z0-9_-]/', '', (string) $order_id) . ' (' . $status . ($reason !== '' ? ': ' . $reason : '') . ')');
                 $invoiceData = [];
             }
 
@@ -238,6 +253,15 @@ class Coinsnap_CheckoutProcessProcess extends Coinsnap_CheckoutProcessProcess_pa
         $GLOBALS['messageStack']->add('checkout_payment', $message, $mode);
     }
     
+    // Gambio's log when available; a logging problem never stops the checkout.
+    protected function writeLog(string $line): void {
+        try {
+            \LogControl::get_instance()->notice($line, 'payment', 'coinsnap', 'warning');
+        } catch (\Throwable $e) {
+            error_log($line);
+        }
+    }
+
     //  string $mode: error | info | debug | warning
     public function save_log_record($mode,$title,$message){
         //$logger = \Gambio\Core\Application::getInstance()->getLogger();
@@ -287,7 +311,7 @@ class Coinsnap_CheckoutProcessProcess extends Coinsnap_CheckoutProcessProcess_pa
     }        
             
     public function getApiUrl() {
-        return ($this->getProvider() === 'btcpay')? $this->configuration->get('btcpay_serverurl') : 'https://app.coinsnap.io';
+        return ($this->getProvider() === 'btcpay')? $this->configuration->get('btcpay_serverurl') : COINSNAP_SERVER_URL;
     }	
 
     public function getStoreId() {

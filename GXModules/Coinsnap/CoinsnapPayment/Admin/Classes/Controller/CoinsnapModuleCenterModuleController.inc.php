@@ -100,22 +100,37 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
             
             if ($this_store) {
                 
+                // One outcome for the webhook: connected, or one error that says the settings are saved but it is not.
+                $webhookProblem = null;
+                $webhookReason = '';
                 try {
                     $webhookExists = $this->webhookExists($apiUrl, $apiKey, $storeId, $provider);
                 } catch (\Throwable $e) {
                     // An API error is not "no webhook": registering now would replace a working secret.
                     $webhookExists = true;
-                    $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap') . $this->apiRefusal('webhook check', $e),'error');
+                    $webhookProblem = 'coinsnap_saved_not_checked';
+                    $webhookReason = $this->apiRefusal('webhook check', $e);
                 }
                 if (! $webhookExists){
                     if (! $this->registerWebhook($apiUrl, $apiKey, $storeId, $provider)) {
-                        $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap'),'error');                           			}
+                        // The server has no webhook of ours for this store, so a stored record is of no use any more.
+                        $this->configuration->clearWebhook($provider, $storeId);
+                        $webhookProblem = 'coinsnap_saved_not_connected';
+                        $webhookReason = $this->webhookRefusal;
+                    }
                     else {
                         $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_registered', 'coinsnap'), 'info');
                     }
                 }
-                else {
+                elseif ($webhookProblem === null) {
                     $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_exists', 'coinsnap'), 'info');
+                }
+                // The shop starts payments only with this store's webhook.
+                if ($webhookProblem !== null && empty($this->configuration->getWebhook($provider, $storeId)['secret'])) {
+                    $webhookProblem = 'coinsnap_saved_not_connected';
+                }
+                if ($webhookProblem !== null) {
+                    $GLOBALS['messageStack']->add_session(sprintf($this->languageTextManager->get_text($webhookProblem, 'coinsnap'), $webhookReason), 'error');
                 }
                 
                 $descriptions = [];
@@ -199,7 +214,10 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
             }
         }
 
-	$GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('configuration_saved', 'coinsnap'). ' '. $connectionData, 'info');
+        // No "saved" success message next to a webhook error: that error already says the settings are saved.
+        if (!isset($webhookProblem)) {
+            $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('configuration_saved', 'coinsnap'). ' '. $connectionData, 'info');
+        }
 
         return MainFactory::create( 'RedirectHttpControllerResponse', xtc_href_link('admin.php', 'do=CoinsnapModuleCenterModule'));
     }
@@ -241,7 +259,11 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
         return false;
     }
 	
+    // The server's reason for refusing the last webhook registration: " (reason)" as escaped plain text, or ''.
+    private $webhookRefusal = '';
+
     public function registerWebhook(string $apiUrl, string $apiKey, string $storeId, string $provider){
+        $this->webhookRefusal = '';
         try {
             $whClient = new Webhook($apiUrl, $apiKey);
             $webhook_events = ($provider === 'btcpay') ? self::BTCPAY_WEBHOOK_EVENTS : self::COINSNAP_WEBHOOK_EVENTS;
@@ -264,7 +286,7 @@ class CoinsnapModuleCenterModuleController extends AbstractModuleCenterModuleCon
             return $webhook;
 
         } catch (\Throwable $e) {
-            $GLOBALS['messageStack']->add_session($this->languageTextManager->get_text('coinsnap_webhook_error','coinsnap') . $this->apiRefusal('webhook registration', $e),'error');
+            $this->webhookRefusal = $this->apiRefusal('webhook registration', $e);
             return false;
         }
     }

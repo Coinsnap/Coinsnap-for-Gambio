@@ -49,6 +49,8 @@ $t_language_text_section_content_array = [
     'coinsnap_webhook_exists'          => 'Der Webhook ist bereits vorhanden. Die Erstellung des Webhooks wird übersprungen',
     'coinsnap_webhook_registered'      => 'Ein neuer Webhook wurde erfolgreich auf dem Coinsnap-Server registriert',
     'coinsnap_webhook_error'           => 'Es konnte kein neuer Webhook im Store registriert werden',
+    'coinsnap_saved_not_connected'     => 'Die Einstellungen sind gespeichert, aber der Webhook ist nicht verbunden%s. Zahlungen werden abgelehnt, bis er verbunden ist. Zum erneuten Versuch noch einmal speichern.',
+    'coinsnap_saved_not_checked'       => 'Die Einstellungen sind gespeichert, aber der Webhook konnte nicht geprüft werden%s. Zum erneuten Versuch noch einmal speichern.',
     'coinsnap_btcpay_key_refused'      => 'Der BTCPay-API-Schlüssel wurde nicht gespeichert: Er muss auf diesen BTCPay-Store beschränkt sein und darf nur Store-Berechtigungen enthalten. Bitte erstellen Sie einen Schlüssel nur für diesen Store und geben Sie ihn erneut ein.',
     'coinsnap_btcpay_key_unrestricted' => 'Der gespeicherte BTCPay-API-Schlüssel ist nicht auf diesen BTCPay-Store beschränkt. Bitte ersetzen Sie ihn durch einen Schlüssel mit Berechtigungen nur für diesen Store.',
     
