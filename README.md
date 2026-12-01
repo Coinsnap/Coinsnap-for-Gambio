@@ -174,6 +174,16 @@ Use the support area in your Coinsnap merchant account or join the official [Coi
 
 ## Changelog
 
+### 1.2.1 — 2026-12-01
+
+- Fix: A new Coinsnap store (one with no webhook yet) could not be connected: saving the settings never registered the webhook, so payments were made but the shop was never told they were paid. The webhook is now registered when the settings are saved.
+- Fix: When the payment server refuses the webhook, the settings page says why (for example: the shop address is not HTTPS, it cannot be reached, the webhook limit is reached) and the reason is written to the shop log. Saving shows one result: saved and connected, or saved but the webhook is not connected.
+- Fix: Without a connected webhook no payment is started: the buyer is sent back to the payment step with the "payment method is not available" message instead of paying an invoice the shop would never hear about. If the settings page reports that the webhook is not connected, save the settings again.
+- Fix: Coinsnap payments no longer need the CoinGecko exchange rate service. Before, the buyer got "ratesListError" and no payment page while that service was down or rate-limited. The rates are now loaded for BTCPay Server only.
+- Fix: After an update from 1.0.0, payment notifications were refused until the settings were saved. The webhook secret stored by 1.0.0 is now accepted until then.
+- Fix: When the payment server refuses an invoice, the reason is written to the shop log.
+- Update: Invoices now carry the order details (billing address, contact data, customer note, line items, totals, link to the order in the admin), so the merchant sees in Coinsnap or BTCPay Server what was bought and by whom.
+
 ### 1.2.0
 
 - Security: Webhooks are verified with the timestamped `X-Coinsnap-Signature` header (Coinsnap) or `BTCPay-Sig` (BTCPay Server), with a timing-safe comparison. A missing webhook secret rejects every webhook.
